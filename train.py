@@ -1,14 +1,15 @@
 import os
 import torch
 import torch.nn as nn
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import Dataset, DataLoader, Subset
 from torchvision import transforms
+from torchvision.transforms import functional as TF
 from torchvision.datasets import OxfordIIITPet
 from PIL import Image
 from tqdm import tqdm
 
 
-# ── ResNet-18 (4-channel input) ───────────────────────────
+# ── ResNet-18 (4-channel input: RGB + trimap) ─────────────
 
 class BasicBlock(nn.Module):
     def __init__(self, in_channels, out_channels, stride=1):
@@ -129,7 +130,8 @@ train_img_transform = transforms.Compose([
     transforms.Resize(256),
     transforms.RandomCrop(224),
     transforms.RandomHorizontalFlip(),
-    transforms.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2),
+    transforms.RandomAffine(degrees=15, translate=(0.1, 0.1)),
+    transforms.ColorJitter(brightness=0.4, contrast=0.4, saturation=0.4),
     transforms.ToTensor(),
     transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225]),
 ])
@@ -138,6 +140,7 @@ train_trimap_transform = transforms.Compose([
     transforms.Resize(256),
     transforms.RandomCrop(224),
     transforms.RandomHorizontalFlip(),
+    transforms.RandomAffine(degrees=15, translate=(0.1, 0.1)),
     transforms.ToTensor(),
 ])
 
@@ -154,11 +157,20 @@ val_trimap_transform = transforms.Compose([
     transforms.ToTensor(),
 ])
 
-train_set = PetDatasetWithTrimap("./data", "trainval", train_img_transform, train_trimap_transform)
-val_set = PetDatasetWithTrimap("./data", "test", val_img_transform, val_trimap_transform)
+# Offline augmentation pool, with a light online rotation applied per fetch so
+# the model sees fresh variants of each cached sample every epoch.
+class OfflineAugmentedDataset(Dataset):
+    def __init__(self, samples):
+        self.samples = samples
 
-train_loader = DataLoader(train_set, batch_size=64, shuffle=True, num_workers=0)
-val_loader = DataLoader(val_set, batch_size=64, num_workers=0)
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, idx):
+        x, y = self.samples[idx]
+        angle = (torch.rand(1).item() - 0.5) * 20  # ±10°
+        x = TF.rotate(x, angle, fill=0)
+        return x, y
 
 
 # ── Training ──────────────────────────────────────────────
@@ -166,6 +178,32 @@ val_loader = DataLoader(val_set, batch_size=64, num_workers=0)
 if __name__ == "__main__":
     device = torch.device("cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu")
     print(f"Using device: {device}")
+
+    # Split trainval 80/20 → train + val. Test split stays untouched (per coursework spec).
+    trainval_train = PetDatasetWithTrimap("./data", "trainval", train_img_transform, train_trimap_transform)
+    trainval_val = PetDatasetWithTrimap("./data", "trainval", val_img_transform, val_trimap_transform)
+
+    base_n = len(trainval_val)
+    indices = torch.randperm(base_n).tolist()
+    split = int(0.8 * base_n)
+    train_indices, val_indices = indices[:split], indices[split:]
+
+    # offline augmentation: pre-generate a fixed augmented training set (3.5× train size),
+    # cycling through train indices. Each sample is independently augmented because
+    # PetDatasetWithTrimap.__getitem__ draws a fresh seed every call.
+    N_AUG = int(3.5 * len(train_indices))
+    print(f"Generating offline augmented training set ({N_AUG} samples ≈ 3.5× of {len(train_indices)})...")
+    offline_samples = []
+    for k in range(N_AUG):
+        i = train_indices[k % len(train_indices)]
+        offline_samples.append(trainval_train[i])
+    print(f"  {len(offline_samples)} augmented training samples ready.")
+
+    train_set = OfflineAugmentedDataset(offline_samples)
+    val_set = Subset(trainval_val, val_indices)
+
+    train_loader = DataLoader(train_set, batch_size=64, shuffle=True, num_workers=0)
+    val_loader = DataLoader(val_set, batch_size=64, num_workers=0)
 
     model = ResNet18(in_channels=4, dropout=0.3).to(device)
     criterion = nn.CrossEntropyLoss(label_smoothing=0.1)
