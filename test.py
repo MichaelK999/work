@@ -1,16 +1,17 @@
-import os
 import torch
 from torch.utils.data import Dataset, DataLoader
 from torchvision import transforms
 from torchvision.datasets import OxfordIIITPet
-from PIL import Image
 from train import ResNet18
 
 
 class PetDatasetWithTrimap(Dataset):
     def __init__(self, root, split, img_transform, trimap_transform):
-        self.dataset = OxfordIIITPet(root=root, split=split, download=True)
-        self.trimap_dir = os.path.join(root, "oxford-iiit-pet", "annotations", "trimaps")
+        self.dataset = OxfordIIITPet(
+            root=root, split=split,
+            target_types=["category", "segmentation"],
+            download=True,
+        )
         self.img_transform = img_transform
         self.trimap_transform = trimap_transform
 
@@ -18,13 +19,8 @@ class PetDatasetWithTrimap(Dataset):
         return len(self.dataset)
 
     def __getitem__(self, idx):
-        image, label = self.dataset[idx]
-
-        img_path = self.dataset._images[idx]
-        trimap_name = os.path.basename(img_path).replace(".jpg", ".png")
-        trimap_path = os.path.join(self.trimap_dir, trimap_name)
-
-        trimap = Image.open(trimap_path).convert("L")
+        image, (label, trimap) = self.dataset[idx]
+        trimap = trimap.convert("L")
 
         image = self.img_transform(image)
         trimap = self.trimap_transform(trimap)
