@@ -1,5 +1,6 @@
 data/
 __pycache__/
+pdfs/
 *.log
 *.pth
 nohup.out
